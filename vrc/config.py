@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PureWindowsPath
 
 from .classification import RUNNER_ASSERTION_MARKERS, markers_for
 
@@ -80,6 +80,39 @@ class ConfigError(ValueError):
     """Raised when the verification policy is missing or malformed."""
 
 
+def _validate_relative_path(raw: str, *, label: str, allow_glob: bool = False) -> None:
+    """Fail closed on any policy path that could escape the extracted tree.
+
+    A policy is written once and replayed on Linux, macOS and Windows runners,
+    so this check must be platform-independent. ``Path.is_absolute()`` alone is
+    NOT enough: on Windows ``Path("/tests")`` is a drive-less rooted path whose
+    ``is_absolute()`` is False, yet ``base / Path("/tests")`` resolves to the
+    root of the current drive. That used to let a policy reach
+    ``shutil.rmtree`` outside the temporary replay tree.
+
+    A single trailing slash is harmless (the repo policy uses ``tests/``);
+    empty/``.``/``..`` segments, backslashes, drives and leading slashes are not.
+    """
+    if "\\" in raw:
+        raise ConfigError(f"{label} {raw!r} must use forward slashes, not backslashes")
+    windows = PureWindowsPath(raw)
+    if raw.startswith("/") or windows.drive or windows.is_absolute():
+        raise ConfigError(
+            f"{label} {raw!r} must be a relative path inside the repository "
+            "(no leading slash, drive or UNC prefix)"
+        )
+    trimmed = raw[:-1] if raw.endswith("/") else raw
+    if not trimmed:
+        raise ConfigError(f"{label} {raw!r} does not name a directory inside the repository")
+    for part in trimmed.split("/"):
+        if part in ("", ".", ".."):
+            raise ConfigError(
+                f"{label} {raw!r} must be a relative path without empty, '.' or '..' segments"
+            )
+        if not allow_glob and any(char in part for char in "*?["):
+            raise ConfigError(f"{label} {raw!r} may not contain glob characters")
+
+
 @dataclass(frozen=True)
 class Config:
     command: tuple[str, ...]
@@ -137,22 +170,11 @@ class Config:
         workdir = data.get("working_directory", "")
         if not isinstance(workdir, str):
             raise ConfigError("working_directory must be a string")
-        # Check the RAW string: PurePosixPath silently normalises "a//b" and
-        # "a/./b", which would let an ambiguous path through. A single trailing
-        # slash is harmless, so strip exactly that before splitting.
-        normalized = workdir[:-1] if workdir.endswith("/") else workdir
-        if normalized:
-            parts = normalized.split("/")
-            if (
-                PurePosixPath(normalized).is_absolute()
-                or normalized.startswith("/")
-                or "\\" in normalized
-                or any(part in ("", ".", "..") for part in parts)
-            ):
-                raise ConfigError(
-                    "working_directory must be a safe relative path inside the "
-                    "repository (no '..', '.', absolute paths, backslashes or empty segments)"
-                )
+        # Check the RAW string, not a normalised copy: PurePosixPath silently
+        # collapses "a//b" and "a/./b", and the old "strip one trailing slash
+        # then test emptiness" trick let "/" through as the repository root.
+        if workdir:
+            _validate_relative_path(workdir, label="working_directory")
         workdir = workdir.strip("/")
 
         command = data.get("command", list(DEFAULT_COMMAND))
@@ -187,6 +209,10 @@ class Config:
         ):
             raise ConfigError("test_paths must be a non-empty list of safe relative paths")
         for path in paths:
+            # The old check only rejected ".." and unsafe roots. Absolute and
+            # drive-qualified paths passed Config.load (and therefore
+            # `vrc validate`) but later escaped the replay tree on Windows.
+            _validate_relative_path(path, label="test_paths entry", allow_glob=True)
             first = path.strip("/").split("/")[0].lower()
             if any(char in path for char in "*?["):
                 continue  # explicit glob, e.g. "**/*_test.go"

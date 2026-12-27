@@ -18,7 +18,7 @@ import tarfile
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from . import __version__
@@ -126,8 +126,18 @@ def _extract_tree(repo: Path, sha: str, destination: Path) -> None:
 
 
 def _safe_relative(path: str) -> Path:
+    """Defence in depth: Config.load already validates, never trust a caller."""
     candidate = Path(path)
-    if candidate.is_absolute() or ".." in candidate.parts:
+    windows = PureWindowsPath(path)
+    if (
+        candidate.is_absolute()
+        or PurePosixPath(path).is_absolute()
+        or path.startswith("/")
+        or "\\" in path
+        or windows.drive
+        or windows.is_absolute()
+        or ".." in candidate.parts
+    ):
         raise ConfigError(f"unsafe path in policy: {path!r}")
     return candidate
 
